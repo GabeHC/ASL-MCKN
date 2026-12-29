@@ -1,84 +1,99 @@
-# ASL-MCKN – Most Connected Keyed Node Utility
+# ASL-MCKN
 
-ASL-MCKN provides a simple way to connect your AllStarLink node to the **most-connected keyed node** shown on the AllStarLink stats page, and to manage reconnect/disconnect via DTMF macros.
+ASL-MCKN is a local Bash utility for AllStarLink nodes. It selects a highly connected keyed node from the public AllStarLink statistics API and asks the local Asterisk `app_rpt` module to connect or disconnect it through the existing `rpt fun` command.
 
-## Features
-- Connect to most-connected keyed node (based on current stats)
-- Reconnect last connected node (same mode)
-- Disconnect last connected node
-- Persistent per-node state (survives reboot)
-- One-command install with optional `rpt.conf` auto-patch
+## Architecture and request flow
+
+```text
+Radio DTMF input
+  -> app_rpt resolves C0-C4 in [functions<NODE>] in rpt.conf
+  -> the rpt.conf cmd macro starts mckn.sh <local-node> <mode>
+  -> mckn.sh validates arguments, obtains its per-node flock, and reads state
+  -> for C2-C4, curl downloads the public keyed-node JSON over HTTPS
+  -> Python 3 validates and ranks node records; mckn.sh validates the choice
+  -> mckn.sh invokes the local Asterisk CLI: rpt fun <local-node> *<mode><remote-node>
+  -> on successful CLI execution, mckn.sh atomically saves the selected node and mode
+```
+
+The project has two operational components:
+
+- `mckn.sh` is installed at `/usr/local/sbin/mckn.sh`. It validates input, serializes concurrent requests, selects nodes, runs the Asterisk CLI and maintains state.
+- `setup.sh` installs `mckn.sh`, prepares the state directory and can back up and patch `/etc/asterisk/rpt.conf` with C0-C4 macros.
+
+The statistics request is an unauthenticated HTTPS GET to `https://api.allstarlink.org/v1/stats/keyed`. Python 3 reads the returned JSON (`nodes`, each node's `node` number and `links` array), sorts by descending link count and ascending node number for ties, and chooses the first valid node other than the last connected node. The script does not make a request if the API response or candidate is invalid.
+
+## DTMF modes
+
+The macros are added under `[functions<NODE>]`; `<NODE>` is the local AllStarLink node number.
+
+| Macro | Script mode | Result |
+| --- | --- | --- |
+| C0 | `0` | Reconnect the saved remote node using its saved mode (2, 3 or 74). |
+| C1 | `1` | Disconnect the saved remote node. |
+| C2 | `2` | Pick the most-connected eligible keyed node and connect in monitor mode. |
+| C3 | `3` | Pick the most-connected eligible keyed node and connect in transceive mode. |
+| C4 | `4` | Pick the most-connected eligible keyed node and connect in local monitor mode (Asterisk mode 74). |
+
+The generated `rpt.conf` entries are:
+
+```ini
+C0=cmd,/usr/local/sbin/mckn.sh <NODE> 0
+C1=cmd,/usr/local/sbin/mckn.sh <NODE> 1
+C2=cmd,/usr/local/sbin/mckn.sh <NODE> 2
+C3=cmd,/usr/local/sbin/mckn.sh <NODE> 3
+C4=cmd,/usr/local/sbin/mckn.sh <NODE> 4
+```
+
+Reload `app_rpt` after patching or editing the configuration:
+
+```sh
+asterisk -rx "module reload app_rpt.so"
+```
+
+Manual invocation is `mckn.sh <local-node> <mode>`. Mode is optional and defaults to `2`; the local node defaults to `60143` for compatibility with the original script. Production macros should always pass the intended local node explicitly.
+
+## State, locking and permissions
+
+State is kept per local node under `/var/lib/asterisk/state/<NODE>/`:
+
+- `last_connected_node.txt` stores the last successfully requested remote node.
+- `last_mode.txt` stores its Asterisk connection mode (`2`, `3` or `74`).
+- `asl-mckn.lock` is a persistent advisory lock file used by `flock` to prevent overlapping DTMF requests from reading or changing state concurrently.
+
+The installer creates the state base and the runtime creates the validated per-node directory. The Asterisk service account needs write access to its state directory and lock, while the installed program remains root-owned and executable. State values are checked again when read. State updates use private temporary files in the same directory and rename into place, so a failed write does not leave a partially written value. The lock serializes this script's own operations; it does not lock unrelated Asterisk CLI commands.
+
+Run `setup.sh` as root so it can install the program and update `/etc/asterisk/rpt.conf`. `mckn.sh` normally runs as the account that executes the `cmd` macro (typically `asterisk`), with that account's existing access to the local Asterisk CLI. Keep the script and its parent directories writable only by administrators. Do not make the state directory world-writable. Node numbers are restricted to positive decimal digits before being used in paths or CLI commands, and downloaded data is treated as untrusted input.
+
+## Credentials and authentication
+
+ASL-MCKN uses **no API credentials or authentication tokens**. It has no username/password login, API key, bearer token, JWT, OAuth flow or credential store. The stats endpoint is public and is fetched with HTTPS without an authorization header. Local access is governed by Linux file ownership and permissions and by Asterisk's local CLI permissions; this is the security boundary for command execution.
 
 ## Requirements
-- AllStarLink / HamVOIP / ASL3
-- Bash
-- curl
-- asterisk
-- util-linux (for `flock`)
-- awk (for setup auto-patch)
 
-## Quick install (recommended)
+- ASL3 or another compatible AllStarLink installation with Asterisk `app_rpt` and a working local Asterisk CLI.
+- Bash, `curl` with HTTPS/TLS support, `flock` (util-linux), `awk`, and standard core utilities (`mktemp`, `mv`, `chmod`, `chown`, `id`, `grep`, `sort`, `head`, `tr`).
+- Python 3 for parsing the AllStarLink JSON statistics response.
+- Root access for installation and optional `rpt.conf` patching; an `asterisk` service account for normal macro execution and state ownership.
+- Network access to `api.allstarlink.org` over HTTPS for modes C2-C4. Modes C0 and C1 use saved local state and do not need statistics access.
+- An existing `/etc/asterisk/rpt.conf` to auto-patch. Installing the script does not require enabling auto-patching.
 
-```bash
-wget https://raw.githubusercontent.com/GabeHC/ASL-MCKN/main/setup.sh
-chmod +x setup.sh
+`setup.sh` supports APT-based systems and pacman-based HamVoIP systems. If the installer cannot identify a supported package manager, install the listed dependencies first. Package names and service-account details can vary by distribution.
+
+## Install
+
+Download from the repository and run as root:
+
+```sh
+curl -fL https://raw.githubusercontent.com/GabeHC/ASL-MCKN/main/setup.sh -o setup.sh
+chmod 755 setup.sh
 sudo ./setup.sh
 ```
 
-The installer will:
-- install `/usr/local/sbin/mckn.sh`
-- create state directory: `/var/lib/asterisk/state/<NODE>/`
-- (optional) patch `/etc/asterisk/rpt.conf` to add C0–C4 macros under `[functions<NODE>]`
-- make a timestamped backup of `rpt.conf` before changes
-
-## DTMF macros (C0–C4)
-
-These are the macros the setup script can add to `[functions<NODE>]` in `rpt.conf`:
-
-```ini
-C0=cmd,/usr/local/sbin/mckn.sh <NODE> 0   ; reconnect last node (same mode)
-C1=cmd,/usr/local/sbin/mckn.sh <NODE> 1   ; disconnect last node
-C2=cmd,/usr/local/sbin/mckn.sh <NODE> 2   ; monitor most connected node
-C3=cmd,/usr/local/sbin/mckn.sh <NODE> 3   ; transceive most connected node
-C4=cmd,/usr/local/sbin/mckn.sh <NODE> 4   ; local monitor most connected node (maps to 74)
-```
-
-Reload after editing / patching:
-
-- **ASL3 (tested):**
-```bash
-asterisk -rx "module reload app_rpt.so"
-```
-- **HamVoIP:** the same command works; if you prefer, you can restart Asterisk.
-
-## Manual usage
-
-```bash
-mckn.sh <NODE> <MODE>
-```
-
-Modes:
-- `0` – reconnect last node using last saved mode
-- `1` – disconnect last connected node
-- `2` – connect most-connected node in **monitor**
-- `3` – connect most-connected node in **transceive**
-- `4` – connect most-connected node in **local monitor** (mapped to ASL `74`)
-
-## Persistent state
-
-Per-node state is stored here:
-
-```
-/var/lib/asterisk/state/<NODE>/
- ├── last_connected_node.txt
- └── last_mode.txt
-```
-
-## Notes about locking
-
-DTMF macros can be triggered multiple times quickly (double-press, retries, RF decoding). `mckn.sh` uses a small lock file to prevent two instances running at once.
+The installer checks dependencies, downloads `mckn.sh` via HTTPS, installs it, and asks whether to add the macros. Before changing `rpt.conf`, it creates a timestamped backup beside the file (`rpt.conf.bak.YYYYMMDD-HHMMSS`) and replaces only its ASL-MCKN marked block in the matching `[functions<NODE>]` section, or appends that section if missing. Review the backup and resulting configuration, then reload `app_rpt`.
 
 ## License
+
 MIT
 
 73 de **BV5DJ**
+
